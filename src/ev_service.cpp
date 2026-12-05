@@ -51,6 +51,8 @@ EvRedisListen::accept( void ) noexcept
     return NULL;
   c->setup_ids( ++this->timer_id );
   c->set_prefix( this->prefix, this->prefix_len );
+  if ( this->env_param.use_envelope( this->sub_route ) )
+    c->env = RedisEnvelope::create( *c, this->env_param );
   return c;
 }
 
@@ -139,10 +141,18 @@ EvRedisService::process( void ) noexcept
     mstatus = this->msg.unpack( &this->recv[ this->off ], buflen, strm.tmp );
     if ( mstatus != DS_MSG_STATUS_OK ) {
       if ( mstatus != DS_MSG_STATUS_PARTIAL ) {
-        fprintf( stderr, "protocol error(%d/%s), ignoring %u bytes\n",
+        /* a protocol error closes the connection, as redis does, unless
+         * the client sent "debug connection" (a person typing commands) */
+        if ( this->debug_conn ) {
+          fprintf( stderr, "protocol error(%d/%s), ignoring %u bytes\n",
                  mstatus, ds_msg_status_string( mstatus ), (uint32_t) buflen );
+        }
+        else {
+          static const char proto_err[] = "-ERR Protocol error\r\n";
+          strm.append( proto_err, sizeof( proto_err ) - 1 );
+          this->push( EV_SHUTDOWN );
+        }
         this->off = this->len;
-        /*this->pushpop( EV_CLOSE, EV_PROCESS );*/
         this->pop( EV_PROCESS );
         break;
       }
@@ -150,6 +160,27 @@ EvRedisService::process( void ) noexcept
       /*this->pushpop( EV_READ, EV_READ_LO );*/
       this->pop( EV_PROCESS );
       break;
+    }
+    if ( this->env != NULL ) { /* forward to a cache, or answer here */
+      const char * cmd    = &this->recv[ this->off ];
+      size_t       cmdlen = buflen;
+      if ( cmd[ 0 ] != '*' ) { /* an inline command, forward it as RESP */
+        char * p = strm.alloc_temp( this->msg.pack_size() );
+        if ( p != NULL ) {
+          cmdlen = this->msg.pack( p );
+          cmd    = p;
+        }
+      }
+      EnvelopeAction act = this->env->on_command( cmd, cmdlen );
+      if ( act == ENV_STALL ) { /* resumes when the replies are in */
+        this->pop( EV_PROCESS );
+        break;
+      }
+      if ( act != ENV_LOCAL ) {
+        this->off += (uint32_t) buflen;
+        this->msgs_recv++;
+        continue;
+      }
     }
     this->off += (uint32_t) buflen;
     this->msgs_recv++;
@@ -181,7 +212,14 @@ EvRedisService::process( void ) noexcept
         this->send_status( status, KEY_OK );
         break;
       case EXEC_DEBUG:
-        this->debug();
+        if ( this->msg.match_arg( 1, MARG( "connection" ), NULL ) == 1 ) {
+          this->debug_conn = true; /* keep open on protocol errors */
+          this->msgs_sent++;
+          this->send_ok();
+        }
+        else {
+          this->debug();
+        }
         break;
     }
   }
@@ -199,6 +237,12 @@ EvRedisService::pub_data_loss( EvPublish &pub ) noexcept
 bool
 EvRedisService::on_msg( EvPublish &pub ) noexcept
 {
+  if ( this->env != NULL ) {
+    if ( this->env->is_inbox( pub ) )
+      return this->env->on_reply( pub );
+    if ( this->env->is_reserved( pub ) ) /* not for pattern subscribers */
+      return true;
+  }
   RedisContinueMsg * cm = NULL;
   bool flow_good = true;
   int  status    = this->RedisExec::do_pub( pub, cm, this );
@@ -222,6 +266,8 @@ EvRedisService::is_subscribed( const NotifySub &sub ) noexcept
 uint8_t
 EvRedisService::is_psubscribed( const NotifyPattern &pat ) noexcept
 {
+  if ( this->env != NULL && this->env->is_inbox_pattern( pat ) )
+    return EV_SUBSCRIBED;
   return this->RedisExec::test_psubscribed( pat );
 }
 
@@ -297,6 +343,11 @@ EvRedisService::get_patterns( uint16_t svc,  int pat_fmt,
 bool
 EvRedisService::timer_expire( uint64_t tid,  uint64_t event_id ) noexcept
 {
+  if ( this->env != NULL ) {
+    bool rearm = false;
+    if ( this->env->timer_expire( tid, event_id, rearm ) )
+      return rearm;
+  }
   if ( tid == this->timer_id ) {
     RedisContinueMsg *cm = NULL;
     if ( this->continue_expire( event_id, cm ) ) {
@@ -316,6 +367,10 @@ EvRedisService::hash_to_sub( uint32_t h,  char *key,  size_t &keylen ) noexcept
 void
 EvRedisService::release( void ) noexcept
 {
+  if ( this->env != NULL ) {
+    this->env->stop();
+    this->env = NULL;
+  }
   this->RedisExec::release();
   this->EvConnection::release_buffers();
   if ( this->notify != NULL )

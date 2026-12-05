@@ -347,7 +347,7 @@ test_stream_includes     := $(lc_includes)
 term_includes            := $(lc_includes)
 redis_rdb_includes       := $(rdb_includes) $(h3_includes)
 
-libraids_files := ev_service ev_http http_auth ev_http_client ev_client \
+libraids_files := ev_service ev_http http_auth ev_http_client ev_client ev_redis_cache redis_envelope \
   shm_client redis_msg redis_cmd_db redis_exec redis_keyspace redis_geo \
   redis_hash redis_hyperloglog redis_key redis_list redis_pubsub redis_script \
   redis_set redis_sortedset redis_stream redis_string redis_transaction \

@@ -4,6 +4,7 @@
 #include <raikv/ev_tcp.h>
 #include <raikv/ev_unix.h>
 #include <raids/redis_exec.h>
+#include <raids/redis_envelope.h>
 
 extern "C" {
 rai::kv::EvTcpListen *redis_create_listener( rai::kv::EvPoll *p,
@@ -20,12 +21,14 @@ struct EvRedisService : public kv::EvConnection, public RedisExec,
                         public PubDataLoss {
   void * operator new( size_t, void *ptr ) { return ptr; }
   kv::EvListen & listen;
+  RedisEnvelope * env; /* not null when commands are forwarded to a cache */
+  bool debug_conn;     /* "debug connection": stay open on a protocol error */
 
   EvRedisService( kv::EvPoll &p,  const uint8_t t,  kv::RoutePublish &sr,
                   kv::EvListen &l,  kv::EvConnectionNotify *n )
     : kv::EvConnection( p, t, n ),
       RedisExec( *sr.map, sr.ctx_id, sr.dbx_id, *this, sr, *this, p.timer ),
-      listen( l ) {}
+      listen( l ), env( 0 ), debug_conn( false ) {}
   void debug( void ) noexcept;
   /* EvSocket */
   virtual void process( void ) noexcept;
@@ -64,6 +67,7 @@ struct EvRedisListen : public kv::EvTcpListen {
   char               prefix[ MAX_PREFIX_LEN ];
   size_t             prefix_len;
   uint16_t           svc;
+  RedisEnvelopeParam env_param; /* set by redis_listener_param() */
 
   EvRedisListen( kv::EvPoll &p, kv::RoutePublish &sr ) noexcept;
   EvRedisListen( kv::EvPoll &p ) noexcept;
